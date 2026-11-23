@@ -1,0 +1,133 @@
+1. Purpose
+This document specifies implementation-level design for the reconciliation module under /reconcile: screen behavior, validation, data schema, API/query contracts, settlement math, dirty-flag algorithm, and acceptance-oriented test cases. It follows the signed-off requirements and HLD.
+
+Authority rules (do not contradict):
+
+Live summary/records always reflect current work_records.
+
+Settlement is a single snapshot per business day, overwritten only when the boss clicks Generate / Regenerate.
+
+Dirty flag is driven only by work-record create/update/delete after a settlement exists for that day.
+
+Commission (and employee name) are snapshotted at generate time.
+
+
+2. System context
+CorporateWebsite (Vite + React + React Router)
+└── /reconcile/*
+    ├── /login
+    ├── /admin          (boss)
+    └── /employee       (employee)
+         │
+         ▼
+    reconcileApi + auth session
+         │
+         ▼
+    Supabase Postgres
+    ├── employees
+    ├── work_records
+    └── daily_settlements
+
+Near-term stack (implementation): React + Vite + Tailwind + @supabase/supabase-js
+Hard rule: all “today”, business-day bounds, and default HH:mm use store timezone utilities — never the device’s local calendar day for accounting.
+
+
+3. Configuration constants
+Key                         Value                   Notes
+STORE_TIMEZONE              America/New_York        Single source of truth
+DEFAULT_COMMISSION_RATE     0.5                     0–1, max 2 decimal places
+MIN_PASSWORD_LENGTH         6                       create / reset / boss change password
+SESSION_KEY                 reconcile_session       localStorage (phase 1)
+SERVICE_OPTIONS             按摩, 拔罐, 足疗          code enum; extend via code change
+PAYMENT_OPTIONS             现金, 支票, 刷卡          code enum; extend via code change
+Currency display            $X.XX                   always 2 decimals
+
+
+
+4. Timezone utilities (detailed)
+Module: src/lib/storeTime.js (name illustrative)
+
+Function                      Behavior
+getStoreNow()                 Current instant interpreted in STORE_TIMEZONE
+getStoreToday()               YYYY-MM-DD for “today” in store TZ
+getBusinessDayRange(dateStr)  Inclusive start/end instants for that store calendar day → ISO for DB filters
+defaultServiceTime(dateStr)   { business_date: dateStr, hhmm: current HH:mm in store TZ }
+formatMoney(n)                $ + Number(n).toFixed(2)
+roundMoney(n)                 half-up to 2 decimals (define explicitly in code; use decimal-safe approach)
+
+Record belonging: a row belongs to business day D iff its business_date = D (preferred) or its timestamptz falls in getBusinessDayRange(D).
+
+Edit constraint: update may change HH:mm only; business_date is immutable. Wrong day → delete + re-create on correct day.
+
+
+
+5. Physical data model
+5.1 employees
+id                bigint generated always as identity primary key
+name              text not null
+username          text not null unique  -- stored lowercase
+password_hash     text not null         -- phase-1 may start hashed; never log plaintext
+role              text not null check (role in ('admin', 'employee'))
+commission_rate   numeric(5,2) not null default 0.50
+                  check (commission_rate >= 0 and commission_rate <= 1)
+status            text not null default 'active'
+                  check (status in ('active', 'disabled'))
+created_at        timestamptz not null default now()
+updated_at        timestamptz not null default now()
+
+Indexes: unique(username); index(role, status).
+
+Rules:
+Admin row seeded: admin / initial password per ops; not listed in employee admin UI.
+Username: trim + lower on write; immutable after create.
+Disabled usernames remain reserved.
+Physically delete only if count(work_records where employee_id = id) = 0.
+Soft lifecycle for others: status toggle only.
+
+
+
+5.2 work_records
+id              bigint generated always as identity primary key
+employee_id     bigint not null references employees(id)  -- NO cascade delete if employee has history; employees with records are not deleted
+business_date   date not null              -- store calendar date
+service_time    time not null              -- HH:mm:ss or time without TZ
+service         text not null check (service in ('Massage','Cupping','FootMassage'))
+                                           -- UI labels 按摩/拔罐/足疗
+payment         text not null check (payment in ('Cash','Check','Card'))
+amount          numeric(10,2) not null check (amount > 0)
+tip             numeric(10,2) not null default 0 check (tip >= 0)
+created_at      timestamptz not null default now()
+updated_at      timestamptz not null default now()
+
+Indexes: (business_date); (employee_id, business_date); (business_date, updated_at).
+On any insert/update/delete: bump updated_at (trigger or app write). Dirty flag compares max(updated_at) for that business_date vs settlement generated_at.
+
+
+
+5.3 daily_settlements
+id                 bigint generated always as identity primary key
+settlement_date    date not null unique
+generated_at       timestamptz not null default now()
+data               jsonb not null
+-- data shape:
+-- {
+--   "date": "YYYY-MM-DD",
+--   "total_revenue": 0.00,
+--   "total_records": 0,
+--   "total_earnings": 0.00,
+--   "employees": [
+--     {
+--       "employee_id": 1,
+--       "name": "快照姓名",
+--       "record_count": 2,
+--       "total_amount": 100.00,
+--       "total_tip": 10.00,
+--       "gross": 110.00,
+--       "commission_rate": 0.50,
+--       "earnings": 60.00
+--     }
+--   ]
+-- }
+created_at         timestamptz not null default now()
+
+Upsert key: settlement_date. Regenerate overwrites data + generated_at.
