@@ -131,3 +131,117 @@ data               jsonb not null
 created_at         timestamptz not null default now()
 
 Upsert key: settlement_date. Regenerate overwrites data + generated_at.
+
+
+6. Session & auth (detailed)
+6.1 Login
+Normalize username: trim().toLowerCase().
+Lookup employee by username.
+If missing → generic “用户名或密码错误”.
+If status === 'disabled' → “账号已停用”.
+Verify password (hash compare).
+Persist session: { id, name, username, role, commission_rate } — no password.
+Navigate: admin → /reconcile/admin; employee → /reconcile/employee.
+
+6.2 Route guards
+Condition                            Action
+No session                           → /reconcile/login    
+Session role ≠ required              → that role’s home
+Boss opens employee route            → admin
+Employee opens admin route           → employee
+
+6.3 Password ops
+Actor                Action                         Rules
+Boss                 Change own password            old + new; new length ≥ 6; next login uses new
+Boss                 Reset employee password        new length ≥ 6; employee cannot self-change
+Employee             -                              out of scope
+
+
+7. Screen specifications
+7.1 Login
+Fields: username, password.
+Errors: invalid credentials; disabled account; missing Supabase config (dev).
+Link back to corporate site optional.
+
+7.2 Employee — work records
+State: selectedDate (default getStoreToday()), records[], loading/error, modal open.
+List columns: 时间, 项目, 支付方式, 金额, 小费, 操作(修改/删除).
+Empty: prompt to add first record.
+Add/Edit modal fields:
+Delete: confirm dialog → delete → refresh list → dirty side-effect if settlement exists.
+
+7.3 Admin shell
+Nav tabs: 营业汇总 | 做工记录 | 员工管理 | 结算.
+Shared selectedDate for tabs 汇总 / 做工记录 / 结算 (not required for 员工管理).
+Header: name + logout + boss change-password entry.
+
+7.4 Admin — 营业汇总
+Cards:
+营业额 = Σ(amount + tip)
+记录数 = count(*)
+上班人数 = count distinct employee_id
+Includes records from active and disabled employees.
+
+7.5 Admin — 做工记录
+Read-only table: 时间, 员工姓名, 项目, 支付方式, 金额, 小费. Sort ascending by time. Live join name from employees (display only; settlement uses snapshot name).
+
+7.6 Admin — 员工管理
+List: 姓名, 用户名, 分成比例, 状态(在职/已停用). Exclude role = admin.
+Create: username, name, password (≥6), commission_rate (default 0.5).
+Edit: name, commission_rate, reset password.
+Disable/Enable: if has_records.
+Hard delete: only if !has_records + confirm.
+UX copy for disabled fix path: enable → employee edits → boss regenerates → disable again.
+
+7.7 Admin — 结算
+UI element                Behavior
+Date picker               shared selectedDate
+Primary button            No row →「生成结算」; has row →「重新生成结算」(always enabled)
+Dirty banner              If dirty: “该日做工记录已发生变更，当前展示为旧结算结果，请点击【重新生成结算】更新”
+Empty-day generate        Allowed; show “该日无员工做工记录”; save zeros + empty employee list
+Body                      Store summary + per-employee lines from data snapshot
+
+
+8. Settlement & dirty-flag algorithms
+8.1 Generate / regenerate
+records = fetch work_records where business_date = D
+employeesMap = fetch employees by ids in records (include disabled)
+
+lines = []
+for each employee_id in group(records):
+  total_amount = sum(amount)
+  total_tip = sum(tip)
+  rate = employeesMap[id].commission_rate   // current profile at generate time
+  name = employeesMap[id].name              // snapshot into line
+  earnings = roundMoney(total_amount * rate + total_tip)
+  lines.append({ employee_id, name, record_count, total_amount, total_tip,
+                 gross: total_amount + total_tip, commission_rate: rate, earnings })
+
+total_revenue = sum(amount + tip over all records)   // or sum of gross
+total_records = records.length
+total_earnings = sum(line.earnings)                  // sum of already-rounded lines
+upsert daily_settlements(settlement_date=D, generated_at=now(), data={...})
+
+
+8.2 Dirty detection
+settlement = get by D
+if !settlement → not dirty
+maxUpdated = max(updated_at) of work_records on D  // null if no records
+dirty = maxUpdated != null && maxUpdated > settlement.generated_at
+Commission-only change: does not set dirty. Boss may still click Regenerate anytime.
+Clear dirty: successful regenerate updates generated_at to now → predicate false.
+
+
+9. API / repository contracts
+Thin wrappers in src/lib/reconcileApi.js (or split files). All dates use store TZ helpers.
+Function                    Input                    Output / side effects
+login                       username, password       user session fields or error
+changeAdminPassword         adminId, old, new        ok / error
+resetEmployeePassword       employeeId, new          ok / error
+fetchEmployees              -                        employees only, with has_records flag
+createEmployee              fields                   created row
+updateEmployee              id, name?, rate?         updated
+setEmployeeStatus           id, active|disabled      updated
+deleteEmployee              id                       fail if has records
+
+
