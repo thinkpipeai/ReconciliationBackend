@@ -243,5 +243,56 @@ createEmployee              fields                   created row
 updateEmployee              id, name?, rate?         updated
 setEmployeeStatus           id, active|disabled      updated
 deleteEmployee              id                       fail if has records
+fetchRecordsByDate          date, optional employeeId                                rows (+ name join for admin)
+createRecord                employeeId, date, time, service, payment, amount, tip    row; may dirty
+updateRecord                id, fields except business_date & employee_id            row; may dirty
+deleteRecord                id                        ok; may dirty
+fetchDaySummary             date                      revenue, count, headcount
+fetchSettlement             date                      row or null + dirty boolean
+generateSettlement          date                      upserted row; clears dirty
+
+Authorization (app-level phase 1): enforce role checks in UI + API helpers; production hardening via RLS is a follow-up (note in risks).
+
+
+10. Frontend structure (proposed)
+
+src/reconcile/
+  ReconcileApp.jsx          # routes
+  Login.jsx
+  AdminDashboard.jsx        # tabs + shared selectedDate
+  EmployeeDashboard.jsx
+  components/
+    ProtectedRoute.jsx
+    ReconcileHeader.jsx
+    ChangePasswordModal.jsx
+    TodaySummary.jsx        # rename conceptually to DaySummary
+    TodayRecords.jsx        # DayRecords (admin read-only)
+    EmployeeManagement.jsx
+    Settlement.jsx
+    AddRecordModal.jsx      # add + edit
+    DatePicker.jsx          # store-TZ aware
+  labels.js                 # service/payment/money formatters
+src/lib/
+  auth.js
+  storeTime.js
+  reconcileApi.js
+  money.js                  # roundMoney
+
+State notes:
+Prefer local React state + load-on-date-change; no global store required for phase 1.
+After record mutations, employee page reloads list; admin settlement should recompute dirty on focus/load.
+
+
+
+11. Validation matrix
+Field                    Client                    Server/DB
+username                 required; normalize       unique; lowercase
+password                 length ≥ 6                hash stored
+commission_rate          0–1; ≤2 dp                check constraint
+amount                   > 0; ≤2 dp                check
+tip                      ≥ 0; blank→0              check
+service/payment          enum                      check
+business_date on edit    immutable UI              reject if changed
+
 
 
